@@ -8,6 +8,7 @@ With this API you can:
 - View an app's repository releases and its versions, including the review timeline of each version
 - Create a version (asynchronous, two-stage: validate, then confirm)
 - Withdraw a version under review, or request takedown of a published version
+- Upload one submission attachment, and supplement materials to resume a suspended review
 
 Every endpoint described here is implemented. This document is the complete interface specification.
 
@@ -142,7 +143,7 @@ Each API Token carries a set of Scopes chosen at creation time. A request is rej
 | Delete an App | `app:delete` |
 | View Versions, Version Creation Tasks, or Parse Results | `version:read` |
 | View a Version's review timeline | `version:read` |
-| Create, confirm, or cancel Version Creation Tasks | `version:write` |
+| Create, confirm, or cancel Version Creation Tasks; upload attachments; supplement suspended tickets | `version:write` |
 | Withdraw a review or request Version takedown | `version:delete` |
 
 ### 3.2 Scope rules
@@ -177,15 +178,16 @@ A Version tag is a free-form string of at most **128 characters**. Tags do not n
 | Value | Meaning | Destructive operation available |
 | ---: | --- | --- |
 | `0` | Reviewing | Withdraw review |
-| `1` | Approved *(historical — not produced by the current workflow, never returned)* | None |
+| `1` | Pending publish (approved, awaiting listing) | Withdraw review |
 | `2` | Published | Request takedown |
 | `3` | Rejected | None |
 | `4` | Withdrawn | None |
 | `5` | Takedown pending | Wait for administrator review |
 | `6` | Taken down | None |
 | `7` | Force-taken-down | None |
+| `8` | Awaiting materials (suspended) | Withdraw review (prefer supplementing to recover) |
 
-Status `1` is a historical value. The current workflow never produces it, and there is no data that would make the API return it. It stays in this table so that, should you ever encounter it, you know what it is: **treat it as a terminal state** — do not fire any destructive operation at it, and do not treat it as "published". Build action logic on `0` and `2` only.
+Status `8` means a reviewer has suspended the submission and is waiting for you to supply materials. Prefer the [supplement flow](#supplement-materials-to-resume-a-suspended-review) in section 6.6; withdraw only to abandon this submission.
 
 ---
 
@@ -204,7 +206,9 @@ Successful responses use `application/json`, except when cancelling a Version Cr
 | Get task status | `200` | Task status object |
 | Cancel a task | `204` | No response body |
 | Get Parse Result | `200` | Parse Result object |
+| Upload an attachment | `200` | `{"name":"report.pdf","url":"https://..."}` |
 | Confirm a task | `200` | Created Version object; entity ID is in `id` |
+| Supplement materials | `200` | `{"message":"supplemented"}` |
 | Withdraw a review | `200` | `{"message":"withdrawn"}` |
 | Request takedown | `200` | `{"message":"taken down"}` |
 
@@ -231,15 +235,15 @@ There is no `updated_at` anywhere in this API — the backend does not expose up
 
 ## 6. API reference
 
-Seventeen endpoints, in five groups.
+Twenty endpoints, in five groups.
 
 | Group | Endpoints |
 | --- | --- |
 | Identity | `GET /v1/whoami` |
 | Apps | `GET /v1/apps`, `GET /v1/apps/{app_id}`, `POST /v1/apps`, `PUT /v1/apps/{app_id}/repo`, `GET /v1/apps/{app_id}/releases`, `DELETE /v1/apps/{app_id}` |
 | Versions | `GET /v1/apps/{app_id}/versions`, `GET /v1/apps/{app_id}/versions/{version_id}`, `GET /v1/apps/{app_id}/versions/{version_id}/reviews` |
-| Version Creation | `POST /v1/apps/{app_id}/versions`, `GET .../tasks/{task_id}`, `GET .../tasks/{task_id}/result`, `POST .../tasks/{task_id}/confirm`, `POST .../tasks/{task_id}/cancel` |
-| Version Disposal | `POST .../versions/{version_id}/withdraw`, `DELETE .../versions/{version_id}` |
+| Version Creation | `POST /v1/apps/{app_id}/versions`, `GET .../tasks/{task_id}`, `GET .../tasks/{task_id}/result`, `POST .../tasks/{task_id}/attachments`, `POST .../tasks/{task_id}/confirm`, `POST .../tasks/{task_id}/cancel` |
+| Version Disposal | `POST .../versions/{version_id}/withdraw`, `POST .../versions/{version_id}/attachments`, `POST .../versions/{version_id}/supplement`, `DELETE .../versions/{version_id}` |
 
 > The response examples below are **excerpts**: they show the fields this document describes. Do not build logic against fields that are not listed here.
 
@@ -498,7 +502,7 @@ This response means deletion completed. Do not repeat the request.
 
 **Errors:** `401` `110301`, `403` `110401`, `404` `300501`, `409` `300601`.
 
-**When the App cannot be deleted — `409` `300601`.** The App has a Version that is reviewing, published, or pending takedown. A published version must not disappear behind the Developer's back, so the platform blocks the deletion. The correct behaviour:
+**When the App cannot be deleted — `409` `300601`.** The App has a Version that is reviewing, awaiting materials, pending publish, published, or pending takedown. A published version must not disappear behind the Developer's back, so the platform blocks the deletion. The correct behaviour:
 
 1. Stop.
 2. Tell the user which Versions block the deletion, and in what states they are.
@@ -592,11 +596,12 @@ curl --fail-with-body --silent --show-error \
 
 | Field | Description |
 | --- | --- |
-| `node` | Node type. One of `SubmitVersion`, `SubmitVersionReviewing`, `SubmitVersionApproved`, `SubmitVersionRejected`, `WithdrawVersion`, `TakeDown`, `TakeDownReviewing`, `TakeDownApproved`, `TakeDownRejected`, `TakeDownDeListed`, `ForceTakeDown`, `VersionPublishing`, `VersionPublished`. |
-| `comments` | Reviewer's comment; empty string when there is none. |
+| `node` | Node type. One of `SubmitVersion`, `SubmitVersionReviewing`, `SubmitVersionSuspended`, `SubmitVersionApproved`, `SubmitVersionPendingPublish`, `SubmitVersionRejected`, `WithdrawVersion`, `TakeDown`, `TakeDownReviewing`, `TakeDownApproved`, `TakeDownRejected`, `TakeDownDeListed`, `ForceTakeDown`, `VersionPublishing`, `VersionPublished`. |
+| `comments` | Reviewer's comment; empty string when there is none. A `SubmitVersionSuspended` node carries the reviewer's suspension reason. |
 | `time` | Node time, **Unix seconds**; `0` means the state was never reached. |
 | `details.reviewer` | Reviewer name; empty string when not yet assigned. |
 | `details.handler` | **Always an empty string on the developer side.** Do not depend on it. |
+| `attachments` | Attachments carried by the node; `[]` when there are none. Notes and attachments supplied at confirmation appear on the `SubmitVersion` node; those supplied when supplementing appear on the later `SubmitVersionReviewing` node. |
 
 **Errors:** `401` `110301`, `403` `110401`, `404` `300501` / `310501`.
 
@@ -608,6 +613,7 @@ Version Creation is **asynchronous and two-stage**. It is the most involved work
 POST /v1/apps/{app_id}/versions      →  202, returns task_id   (no version exists yet)
 GET  .../tasks/{task_id}             →  poll all_status
 GET  .../tasks/{task_id}/result      →  inspect package metadata   (only when all_status = 2)
+POST .../tasks/{task_id}/attachments →  optional: attach material to the submission
 POST .../tasks/{task_id}/confirm     →  200, NOW a Version exists
 ```
 
@@ -793,6 +799,41 @@ Where these values come from: `app_name`, `app_desc`, and `release_notes` are re
 
 **Errors:** `401` `110301`, `403` `110401`, `404` `310502`, `409` `310601`.
 
+#### `POST /v1/apps/{app_id}/versions/tasks/{task_id}/attachments`
+
+Uploads one submission attachment (optional). Call it after the Parse Result and before Confirm, to attach supporting material — a test report, release notes, or anything the reviewer should see alongside the submission.
+
+**Required scope:** `version:write`.
+
+The request is `multipart/form-data` with the file field named `file`:
+
+```bash
+ATTACHMENT_JSON="$( {
+  curl --fail-with-body --silent --show-error \
+    -X POST \
+    -H "Authorization: Bearer ${TDP_API_TOKEN}" \
+    -F 'file=@release-notes.pdf' \
+    "${TDP_BASE_URL}/v1/apps/${APP_ID}/versions/tasks/${TASK_ID}/attachments"
+} )"
+
+printf '%s
+' "${ATTACHMENT_JSON}" | jq .
+```
+
+**Rules**
+
+- One attachment per upload; the attachment content is limited to **10 MiB**.
+- Allowed extensions: documents `pdf`, `doc`/`docx`, `xls`/`xlsx`, `ppt`/`pptx`, `txt`, `csv`, `md`; archives `zip`, `7z`, `rar`, `tar`, `gz`, `tgz`, `tar.gz`. **The extension must match the file's actual signature** — renaming does not pass.
+- Use the returned `url` **verbatim** as `attachment.url` in the Confirm body; never rewrite or re-host it.
+
+**Response** `200`:
+
+```json
+{"name":"report.pdf","url":"https://..."}
+```
+
+**Errors:** `400` `220201` (file missing, oversized, or of a rejected format), `401` `110301`, `403` `110401`, `404` `310502` (task missing, cancelled, or expired), `409` `310601` (task already confirmed).
+
 #### `POST /v1/apps/{app_id}/versions/tasks/{task_id}/confirm`
 
 Confirms a task and creates the Version.
@@ -815,11 +856,25 @@ export VERSION_ID="$(printf '%s\n' "${VERSION_JSON}" | jq -er '.id')"
 
 **Response** `200` — the created Version object; the entity UUID is in `id`.
 
+Confirm accepts an optional JSON body that records a submission note and one attachment on the `SubmitVersion` timeline node:
+
+```json
+{
+  "comments": "This submission fixes several issues",
+  "attachment": {
+    "name": "release-notes.pdf",
+    "url": "https://cdn.example.com/attachment/..."
+  }
+}
+```
+
+`comments` is trimmed and limited to **500 characters**; at most one attachment is accepted. An invalid attachment reference — wrong format, host, or storage prefix — fails with `400` `220201`.
+
 **Confirmation is idempotent.** After an ambiguous network failure, retry with the same `task_id`; a successful retry returns the Version created by the first confirmation, not a duplicate. Design your client so that an unknown outcome leads to a retry, not to a fresh task.
 
 A newly confirmed Version starts in reviewing status (`status=0`) and enters the review workflow.
 
-**Errors:** `401` `110301`, `403` `110401`, `404` `310502`, `409` `310601`.
+**Errors:** `400` `220201` (invalid attachment reference or overlong comments), `401` `110301`, `403` `110401`, `404` `310502`, `409` `310601`.
 
 #### `POST /v1/apps/{app_id}/versions/tasks/{task_id}/cancel`
 
@@ -983,7 +1038,7 @@ Do not rely on the platform as a gatekeeper for any of the following:
 - **A corrupt `.tar.gz` is classified as a download failure, not an unpack failure.** Format detection reads only the file header, so a damaged archive fails `package_download_failed`.
 - **"Missing" and "non-compliant" are different failures.** A file that is not found fails `missing_required_files`; a file that is present but wrong fails its own content step (`invalid_config_ini`, `invalid_language_files`, or `icon_validation_failed`).
 - **A non-compliant `config.ini` suppresses three checks** — see 6.5.4.
-- **Task endpoints require ownership.** Status, result, cancel, and confirm all require the task to belong to the Token's Developer and to the App in the path; otherwise it is treated as not found (`404` `310502`).
+- **Task endpoints require ownership.** Status, result, attachment upload, cancel, and confirm all require the task to belong to the Token's Developer and to the App in the path; otherwise it is treated as not found (`404` `310502`).
 - **Cancellation has a boundary.** You may cancel while the download or validation is running; a task whose confirmation has already begun cannot be cancelled, because the platform does not interrupt a write that has started.
 
 ### 6.6 Version Disposal
@@ -1002,15 +1057,17 @@ printf '%s\n' "${VERSION_JSON}" | jq '{id, version, status, created_at}'
 
 | Current status | Valid operation |
 | --- | --- |
-| `0` Reviewing | [Withdraw the review](#withdraw-a-reviewing-version) |
+| `0` Reviewing | [Withdraw the review](#withdraw-an-unlisted-version) |
+| `1` Pending publish | [Withdraw the review](#withdraw-an-unlisted-version) |
 | `2` Published | [Request takedown](#request-takedown-of-a-published-version) |
+| `8` Awaiting materials | [Supplement materials](#supplement-materials-to-resume-a-suspended-review) — preferred; [withdraw](#withdraw-an-unlisted-version) only to abandon |
 | any other | No destructive operation is available |
 
-#### Withdraw a reviewing Version
+#### Withdraw an unlisted Version
 
 **Endpoint:** `POST /v1/apps/{app_id}/versions/{version_id}/withdraw`
 
-Valid only for `status=0`.
+Valid only for `status=0` (Reviewing), `status=1` (Pending publish), or `status=8` (Awaiting materials). For `status=8`, prefer supplementing; withdrawal abandons the submission.
 
 **Required scope:** `version:delete`.
 
@@ -1038,6 +1095,56 @@ curl --fail-with-body --silent --show-error \
 ```
 
 **Errors:** `400` `220201` (input validation, such as missing comments), `401` `110301`, `403` `110401`, `404` `310501`, `409` `220601`.
+
+#### Supplement materials to resume a suspended review
+
+**Endpoint:** `POST /v1/apps/{app_id}/versions/{version_id}/supplement`
+
+Valid only for `status=8` (Awaiting materials). When a reviewer suspends the submission, the Version enters this state and waits for your materials. Supplementing **resumes the original ticket with the same reviewer** — no new ticket is created.
+
+If you have an attachment, upload it first to the Version attachment endpoint. The request format is identical to task attachments: `multipart/form-data`, field `file`, 10 MiB limit, extension must match the file signature:
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -X POST \
+  -H "Authorization: Bearer ${TDP_API_TOKEN}" \
+  -F 'file=@answer.zip' \
+  "${TDP_BASE_URL}/v1/apps/${APP_ID}/versions/${VERSION_ID}/attachments"
+```
+
+Then submit the supplement. Provide **at least one** of `comments` or `attachment`:
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -X POST \
+  -H "Authorization: Bearer ${TDP_API_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{
+    "comments": "Added the installation test report",
+    "attachment": {
+      "name": "answer.zip",
+      "url": "https://cdn.example.com/attachment/..."
+    }
+  }' \
+  "${TDP_BASE_URL}/v1/apps/${APP_ID}/versions/${VERSION_ID}/supplement"
+```
+
+**Request body**
+
+| Field | Type | Required | Description |
+| --- | --- | :-: | --- |
+| `comments` | string | One of the two | Note for the reviewer. Trimmed, at most **500 characters**. |
+| `attachment` | object | One of the two | `{"name", "url"}` — the `url` must be the address returned by the attachment upload, verbatim. |
+
+**Response** `200`:
+
+```json
+{"message":"supplemented"}
+```
+
+On success the ticket returns to reviewing and the Version returns to `status=0`, still handled by the same reviewer. The note and attachment are recorded on the later `SubmitVersionReviewing` timeline node. Do not repeat a supplement that already succeeded.
+
+**Errors:** `400` `200201` (both `comments` and `attachment` empty), `400` `220201` (overlong comments or invalid attachment reference), `401` `110301`, `403` `110401`, `404` `310501`, `409` `220601` (no suspended ticket exists).
 
 #### Request takedown of a published Version
 
@@ -1140,13 +1247,13 @@ Version Creation Task missing, inaccessible to the current Developer/App, cancel
 | `110401` | `403` | Token lacks the required Scope |
 | `110501` | `404` | API Token not found or deleted |
 | `200201` | `400` | Developer input violates a business rule; inspect `title` and `detail` |
-| `220201` | `400` | Review input validation failed, such as missing withdrawal comments |
+| `220201` | `400` | Review input validation failed — missing withdrawal comments, an overlong note, or an invalid attachment format/reference |
 | `220501` | `404` | Review record not found or not owned by the current Developer |
 | `220601` | `409` | Current review state does not allow the transition |
 | `220701` | `409` | Review operation violates a business rule, e.g. force-takedown of a non-published Version |
 | `300201` | `400` | App field validation failed, e.g. missing required field or invalid repo |
 | `300501` | `404` | App not found or not owned by the current Developer |
-| `300601` | `409` | The App has a reviewing, published, or takedown-pending Version and cannot currently be deleted |
+| `300601` | `409` | The App has a reviewing, awaiting-materials, pending-publish, published, or takedown-pending Version and cannot currently be deleted |
 | `300602` | `409` | This App ID is already registered by you on the platform |
 | `300603` | `409` | This App ID is already used for another kind |
 | `300604` | `409` | This App ID belongs to another Developer and can never be registered again |
@@ -1154,7 +1261,7 @@ Version Creation Task missing, inaccessible to the current Developer/App, cancel
 | `300901` | `502`/`503` | App upstream dependency failed |
 | `310501` | `404` | Version not found or not related to the specified App |
 | `310502` | `404` | Version Creation Task missing, inaccessible, or expired |
-| `310601` | `409` | Task state does not allow reading results, cancellation, or confirmation |
+| `310601` | `409` | Task state does not allow reading results, cancellation, uploading an attachment, or confirmation |
 | `310801` | `429` | Version Creation Task creation hit the capacity limit |
 | `340201` | `400` | Repository URL or host validation failed: not a recognizable `owner/repo` form, or unsupported host |
 | `340801` | `429` | Upstream Repo quota exhausted or request rate-limited |
@@ -1174,7 +1281,7 @@ Follow this sequence:
 3. `401` / `110301` — stop and request a valid Token. Do not retry blindly; a retry loop against an invalid token only burns rate limit.
 4. `403` / `110401` — stop and report the missing Scope from `detail`. **Do not probe other resources** to discover what the token can do; `GET /v1/whoami` is the supported way to inspect Scopes.
 5. `404` — reload entity IDs from the App or Version list; the ID may be stale or may belong to another resource. For task code `310502`, the task may have been cancelled or expired and must be recreated.
-6. `409` — use `code` to distinguish an ordinary business-validation failure from a Task or Review state conflict. Reload resource state before deciding. **Never retry indefinitely.**
+6. `409` — use `code` to distinguish an ordinary business-validation failure from a Task or Review state conflict. When supplementing, `220601` means there is no suspended ticket. Reload resource state before deciding. **Never retry indefinitely.**
 7. `429` / `300801` / `340801` — wait for the number of seconds given by `details.retry_after`, then retry the Release-list or upstream-repo request. Never flood the service with concurrent requests.
 8. `502` / `340901` — the upstream Repo failed while querying the Release list. Preserve the error and retry a bounded number of times. Package download or parsing failures do **not** return HTTP errors — they show up as failed task steps (see [section 6.5](#65-package-validation)).
 9. `503` / `990301` — the service is shutting down. Retry task creation later with the same input.
